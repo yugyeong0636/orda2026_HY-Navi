@@ -1,0 +1,976 @@
+"""Participant node: drivable-area tracking + LiDAR passing + traffic-light hold.
+
+Lane paint is not reliable away from the start line, so steering follows the
+asphalt itself: per scan row we take the run of road-coloured pixels that the
+vehicle is sitting in, and aim at its centre. Cones, kerbs and stopped cars are
+not road-coloured, so they narrow that run on their own.
+
+Touching or crossing lane paint is not scored in this event; leaving the
+carriageway is. The aim point is therefore the middle of the drivable area -
+the line with the most room to both edges - and not a place inside one lane.
+
+Reference frames used for tuning (both 640x360 rgb8):
+  sensors/camera.png   start line, both lane lines visible, red lamp 18x18 px
+  sensors2/camera.png  cone section, no usable lane paint, red building wall
+Values marked TUNE still need testing across the rest of the course.
+"""
+import collections
+import math
+import os
+import time
+
+import cv2
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Image, LaserScan
+from std_msgs.msg import Float32
+from orda_interfaces.msg import OrdaDriveCommand
+
+# ---------------------------------------------------------------- geometry
+IMAGE_CENTRE = 320.0
+SCAN_ROWS = (330, 310, 290, 270, 250, 230, 210)   # bottom-up: anchor walks up
+BAND = 1                          # take +/- BAND rows around each scan row
+NEAR_ROW = 290                    # rows at or below this count as "near"
+FAR_ROW = 250                     # rows at or above this count as "far"
+FAR_WEIGHT = 0.6                  # lookahead dominates the steering error
+MIN_ROAD_RUN = 40                 # px: narrower than this is not a road run
+# Lane paint, kerb joints and shadows cut the asphalt into pieces, and which
+# piece the anchor lands in flips between frames: at y=290 the selected run
+# jumped 0-429 then 289-572 on consecutive samples, moving the aim point 216 px.
+# Bridging gaps this small keeps the run the whole carriageway.
+GAP_MERGE = 30                    # px of non-road that does not end a run
+ANCHOR_SLEW = 45                  # px the aim point may move between rows
+# A run further than this from the aim point is not our road. The slew limit
+# alone could not stop the jump, because the aim point is afterwards clamped
+# back inside the chosen run and that clamp wins.
+RUN_MAX_DIST = 120
+ERROR_SCALE_PX = 160.0            # px of offset that counts as an error of 1.0
+ERROR_CLAMP = 1.5                 # a partly hidden road must not explode the error
+
+# Asphalt is dark and nearly grey; grass, kerbs, buildings and cones are not.
+ROAD_MAX_V = 110                  # TUNE: measured asphalt V ~46
+ROAD_MAX_S = 70                   # TUNE: measured asphalt S ~16
+# - in sunlight. Inside a building's shadow the asphalt is lit by the blue sky
+# alone, so it stays dark but takes the sky's colour: measured H 107-108,
+# S 83-105, V 24-39, against H 107-135, S 12-34, V 36-58 outside the shadow.
+# S <= 70 therefore threw the shadowed part of the carriageway away, the run
+# ended at the shadow line, and the aim point chased the sunlit strip - which
+# is what walked the car off the road into a building about 30 s in. On the
+# recorded frames from that corner the shadow was most of the road ahead.
+# Nothing else in the scene is both this dark and this blue: the sky shares the
+# hue but sits at V~161, grass at H~58, kerbs and cones below H 25, and the
+# darkest blue windows measured V 62-144.
+SHADOW_MAX_V = 60                 # shadowed asphalt measured V 24-39
+SHADOW_MAX_S = 140                # dark blue paintwork is more saturated
+SHADOW_HUE = (95, 140)            # the sky's cast
+
+# The orange centre line is recorded, not steered by. Holding one lane used to
+# cost a half-lane of offset to the right of this paint (72 px at y=230 rising
+# to 157 px at y=290) and, wherever the white edge line showed, a target
+# measured in from that line instead. Both are gone: paint contact is not
+# scored, leaving the carriageway is, and an aim point pressed up against the
+# right-hand edge of the road is exactly the one that puts the car into a kerb
+# or a building the moment the drivable run is cut short on that side. The
+# dashes are still read at one row, so a trace can answer "which side of the
+# paint were we on?" without replaying camera frames.
+YELLOW_LO, YELLOW_HI = (12, 70, 90), (38, 255, 255)
+YELLOW_ROW_BAND = 3               # rows either side; dashes are sparse
+# (not YELLOW_BAND - the traffic-light section already uses that name for a
+#  hue range, and the later definition silently won.)
+YELLOW_NEAR = 90                  # px from the anchor, so cones are not lines
+YELLOW_REPORT_ROW = 290           # row whose centre-line x goes into the trace
+
+# ---------------------------------------------------------------- control
+# Fitted to a 20 Hz trace of a 60 s autonomous run. The error autocorrelates
+# at 0.96 one tick out, so the weave is real vehicle motion, not measurement
+# noise, and the loop oscillated at 0.15 Hz (6.6 s period) with Kp=48, Kd=8.
+# Steering -> lateral position is a double integrator, so P alone cannot damp
+# it: from w_n=0.94 rad/s the plant gain is 0.0185, giving Kd = 2*z*w_n/k for
+# damping ratio z. Kp=30 -> w_n=0.75 rad/s, and z=0.7 wants Kd~56.
+# Kd=50 with a one-tick derivative drove the steering into the 200 units/s
+# rate limit 45% of the time (was 14%), so the wheel could never reach the
+# commanded angle and the D term stopped damping and started slamming.
+# The derivative is now measured over a window, not one 50 ms tick, and the
+# D contribution is bounded by STEER_KD * DERIV_CLAMP = 45 units.
+STEER_KP = 30.0
+STEER_KD = 25.0
+# The command, not the corner, was hitting the 200 units/s rate limit: the
+# Ki=8/Kc=45 run saturated 24% of the time even where |curvature| < 0.11, so
+# slowing for bends would not have helped. Smoothing the target before the
+# rate limiter cut saturation from 20% to 6% without shrinking the steering,
+# which then bought room to raise the gains.
+STEER_TARGET_SMOOTH = 0.35
+# The course is a loop, so there is almost always a steady curvature pulling
+# the car off centre, and PD on a double integrator cannot remove a constant
+# disturbance: the Kp25/Kd20 run held a median |error| of 0.674 (about 108 px)
+# the whole way round. The integral term cancels that bias; it is clamped and
+# reset on measurement loss so it cannot wind up.
+STEER_KI = 12.0
+INTEGRAL_CLAMP = 2.5              # contributes at most 30 units
+# Curvature feedforward. On the sharpest fifth of the Kp25/Kd20 run the median
+# |error| was 0.969 - about 155 px wide of centre - while the wheel only
+# reached 27.6 of the 100 available, so the car ran wide through every bend
+# instead of turning into it. Steering on the curvature the far rows already
+# report anticipates the bend rather than waiting for the error to build.
+STEER_KC = 70.0                   # median |curv| 0.393 -> about +28 units
+# Curvature is a difference of two noisy row errors, so on a straight it still
+# wanders (0.042 per tick, which Kc turns into 2.9 units of steering jitter -
+# more than the P term contributes). A 0.10 deadband removes that on paper but
+# made the car worse on the road: straight-line steering std went 30.6 -> 36.2
+# and median |error| 0.231 -> 0.398, because the term now switches on and off
+# around the threshold and that step is its own disturbance. Left at 0.
+CURVE_DEADBAND = 0.0
+STEER_SLEW = 10.0                 # 200 units/s limit at 20 Hz -> 10 per tick
+ERROR_SMOOTH = 0.4                # EMA time constant ~0.1 s, far below 6.6 s
+DERIV_WINDOW = 0.25               # s: long enough to see 0.15 Hz, short enough to lead
+DERIV_CLAMP = 1.5
+# Raised from 11.0 on the trace14 run's own numbers: the bend factor stayed
+# under 0.3 for 74% of the lap and under 0.4 for 88%, mean |error| was 0.095
+# against a clamp of 1.5, and the wheel touched +/-100 for one tick in 95 s -
+# the loop was nowhere near its limits. Replaying the speed law below over that
+# lap's recorded (error, curvature) lifts the mean lane speed 9.3 -> 11.6 m/s
+# for a worst-corner cost of 3.8 -> 4.1 m/s.
+# 19.44 m/s is the 70 km/h the qualifier needs; the cap is 22.22 (80 km/h).
+BASE_SPEED = 19.44                # m/s on a straight (max allowed 22.22)
+MIN_SPEED = 3.0                   # TUNE: m/s through a bend
+# Every gain above was fitted against a 6-7 m/s trace. Lateral travel per
+# unit of steering grows with speed, so carrying those numbers up to 11 m/s
+# would raise the loop gain by about the same factor and bring back the
+# 0.15 Hz weave they were fitted to kill. Scaling them by the speed they were
+# measured at keeps the loop where it was tuned; the clamp stops the term
+# exploding while the car is creeping or stopped.
+GAIN_REF_SPEED = 7.0              # m/s the gains above were fitted at
+# The clamp must sit below GAIN_REF_SPEED / BASE_SPEED or the scaling stops
+# working at the top of the speed range and the loop runs hotter than the
+# speed its gains were fitted at - the weave they were fitted to kill. At
+# BASE_SPEED 19.44 that ratio is 0.360, so 0.35 keeps scaling to the cap.
+GAIN_SCALE_MIN = 0.35
+GAIN_SCALE_MAX = 1.30
+CREEP_SPEED = 0.5                 # m/s below which the wheel cannot work
+# Curvature here is (far error - near error); on a normal road it sits around
+# 0.2-0.5 from perspective alone, so a gain of 3.0 pinned every lap to
+# MIN_SPEED - the first auto run averaged 1.69 m/s because of this.
+# Cut back hard: 1.2 was braking for every bend and the car never got to use
+# the speed above. The lane loop has the margin for it - over trace14 and
+# trace15 the mean |error| was 0.095 against a clamp of 1.5 and the wheel
+# reached +/-100 for one tick in 95 s - so the bend term was spending time it
+# did not need to spend. The error part of the same sum is what actually
+# matters, since a car already off line is the one that runs wide.
+CURVE_GAIN = 0.6
+ERROR_SLOW = 0.8                  # weight on |error| in the same bend term
+# Rows lost means the drivable run broke up - a kerb, a narrowing, or
+# something standing in the road - and the camera reports it before the LiDAR
+# corridor does. It was put in to catch the cone gate; the rulebook makes that
+# section optional and we take the turning section instead, so what it is
+# worth now is insurance against the one expensive penalty: leaving the course
+# costs +10 s per recovery, against +3 s for a cone. Halved accordingly.
+ROWS_SLOW = 0.8                   # bend added per unit fraction of rows lost
+BLIND_SPEED = 1.5                 # m/s when no road run is found at all
+
+# ---------------------------------------------------------------- lidar
+# The old guard braked for the nearest return inside a +/-15 degree sector,
+# which 20 m out is 5.3 m either side of the car: kerbs, poles and parked
+# cars that were never in the way. In trace13 one of them held the car at
+# 2.5 m/s for four seconds with the road clear ahead. What matters is whether
+# the car's own corridor is blocked, and that corridor has a constant width.
+CORRIDOR_HALF = 1.2               # m: half the body, plus a margin
+# A straight tube along the current heading is not the path the car takes. In
+# trace14 it held an obstacle at 22.6 m - outside the brake range, so no brake
+# yet - lost it for three ticks as the car rotated through a left-hander, and
+# found it again at 3.3 m: the entire 17.6 -> 3.3 m window in which the brake
+# was supposed to act. The car passed it at 0.80 m. Flaring the corridor with
+# range covers the heading change without going back to the +/-15 degree
+# sector, which 20 m out was 5.3 m either side and braked for every kerb.
+# Flare alone was not enough. In trace15 the car was mid-left-hander at 11 m/s
+# with the wheel at -68 when the corridor went from 24.2 m to 5.7 m in one
+# tick and it stopped dead against the thing at 0.80 m - the same failure as
+# trace14, because a tube that cannot bend cannot see round a corner however
+# wide it is. The corridor now swings into the bend the far rows report.
+# Cut back once the swing below took over the job of following the bend. A
+# flare of 0.060 made the corridor 3.24 m wide either side at 34 m - a 6.5 m
+# box that swallowed kerbs, walls and parked cars that were never in the way.
+# trace17 spent 56.7 s of its 80.1 s lap with something in the corridor.
+CORRIDOR_FLARE = 0.020            # m of extra half-width per metre of range
+CORRIDOR_SWING = 0.45             # TUNE: rad of swing per unit of curvature
+CORRIDOR_SWING_MAX = 0.30         # rad: about 17 degrees, 9 m at 30 m
+# Curvature is a difference of two noisy row errors and wanders by about 0.1
+# on a straight, which without a deadband swung the corridor 1.9 m sideways at
+# 20 m - enough to walk it off a cone gate that was dead ahead. Below the
+# deadband the corridor points down the nose, where a straight road's
+# obstacles actually are.
+CORRIDOR_SWING_DEAD = 0.12        # units of curvature that do not move it
+OBSTACLE_LOOK = 34.0              # m: BRAKE_RANGE is 31.1 m at 70 km/h
+STOP_RANGE = 3.0                  # m: full stop when there is no way round
+# Was a full stop "mid-pass; it is not working". It is the stop that was not
+# working: a stationary car reads the same frame and the same range for ever,
+# so in trace15 and trace16 it parked 0.8 m off the yellow car for 20 s and
+# 12.6 s and that was the run. While a side to pass on is known, keep rolling
+# at a creep and let the wheel finish the job instead.
+BLOCKED_STOP = 1.2                # m: creep, not stop, while mid-pass
+SLOW_RANGE = 9.0                  # m: floor under the brake range
+BRAKE_TIME = 1.6                  # s of warning, so 17.6 m at 11 m/s
+BRAKE_RANGE = max(SLOW_RANGE, BRAKE_TIME * BASE_SPEED)
+# Going round. The camera already steers round a stopped car - it is not
+# road-coloured, so it cuts the drivable run short - but only once the car
+# fills enough of the frame, and by then we have braked to nothing. The
+# LiDAR has it at 25 m. A pass aims this far to the side of its own edge.
+PASS_CLEARANCE = 1.8              # m from our centre line to the obstacle
+PASS_WIDTH = 2.6                  # m of free road a side needs to be usable
+SIDE_LIMIT = 3.5                  # m: never aim further off our line than this
+# Tried at 5.5 alongside a stronger pass; both went back. At 5.5 the held
+# track's floor below also rose to 5.5, so the car went past at 0.80 m still
+# doing 5.5 m/s instead of crawling.
+AVOID_SPEED = 4.0                 # m/s while actually going round something
+CRAWL_SPEED = 1.5                 # m/s of creep while squeezing past something
+# Nothing in front of a stopped car ever changes, so every stop needs a way
+# out of itself. Both of the last two runs ended parked in front of the yellow
+# car with the road clear behind: 20 s and 12.6 s of a 110 s run.
+STUCK_TIME = 1.5                  # s held at a standstill before forcing a move
+STUCK_STEER = 40.0                # extra units of lock toward the chosen side
+# A cone gate is not a car to be gone round. In trace14 neither side of the
+# first cone held PASS_WIDTH, so pass_lateral came back None and the brake was
+# the only answer left: lap 1 crawled the gate at 2.5 m/s, and lap 2 - having
+# seen the cones at 24 m instead of 11 - nudged aside, lost them out of the
+# corridor, cancelled the pass and took the open road beside the gate at
+# 10 m/s. The span between two bodies is a way through when the car fits.
+GATE_WIDTH = 2.0                  # m of span the car needs between two bodies
+# AVOID_SPEED applies from here in, not from BRAKE_RANGE: 10.7% of trace14 sat
+# at 4 m/s with the pass long since decided and the obstacle 20 m away.
+PASS_SPEED_RANGE = 8.0            # m: full avoid speed at or inside this
+# The corridor moves with the car, so one detection is not a measurement of
+# one object over time - trace14 flipped between a reading and nothing 32
+# times in 110 s, engaged and dropped the pass 24 times, and reversed the pass
+# side 3 times mid-manoeuvre. Holding the last obstacle and coasting it in at
+# our own speed stops the brake and the pass being abandoned mid-way.
+TRACK_HOLD = 0.8                  # s to keep coasting an obstacle we lost
+TRACK_MATCH = 4.0                 # m of range step that still reads as ours
+TRACK_PASSED = 0.3                # m: a coasted track this close is behind us
+# Pedestrians. +15 s is the most expensive thing on the course, and the answer
+# to one is always the brake - someone walking into the road walks into
+# wherever we swerved to. The driving corridor is deliberately barely wider
+# than the car, so it does not see them step off the kerb until far too late.
+# This band is wider, is never offered as something to go round, and only ever
+# caps the speed, so it cannot deadlock the way a stop can.
+WATCH_HALF = 2.0                  # m either side of our line
+WATCH_RANGE = 14.0                # m: only what is close enough to matter
+WATCH_SPEED = 6.0                 # m/s cap while anything is in the band
+# 55 was too weak to win the argument. Going round the yellow car the pass
+# angle reached 0.35 rad - 19 units - while the lane error and curvature were
+# together asking for 50 units of the other way, so the car tracked the road
+# straight into it and the brake was the only thing left. 85 lets a committed
+# pass actually move the car off the lane it is holding.
+# Tried at 140 with the lane terms held down to 45% while passing, on the
+# measurement that the pass term averaged 8.7 units against 30.3 of actual
+# steering and lost the argument 40.4% of the time. It made everything worse:
+# mean |error| 0.126 -> 0.327, the wheel reached full lock for the first time,
+# the lap went 80.9 s -> 103.7 s, and the car passed closer, not wider
+# (0.80 m -> 0.30 m). The lane term is what keeps the car on the road, and a
+# pass that fights it trades a +5 s touch for a +10 s departure. Left at 85.
+STEER_KA = 85.0                   # steering units per radian of pass angle
+SAME_OBJECT = 1.0                 # m of range step that still reads as one body
+# A return at 90 degrees and 1 m is a thing beside the car, not in front of
+# it, and the corridor test alone counted it as an obstacle at zero range.
+MIN_FORWARD = 0.8                 # m: closer than this it is already touching
+
+# ---------------------------------------------------------------- lights
+# Measured over the start-line wait in drive_log2 (lamp always 18x18 px at
+# x=448): red H~0/179 at y=105, yellow H=20 at y=132, green H=67 at y=159.
+# Red straddles the hue wrap, so it is counted as two bands, never averaged.
+LAMP_ROW_MAX = 175                # lamps sit well above the horizon (~190)
+LAMP_AREA = (60, 1200)            # real lamp measured 251 px^2
+LAMP_ASPECT = (0.70, 1.40)
+LAMP_FILL = 0.60                  # area / bbox area; a disc is ~0.785
+LAMP_SAT_LO = (0, 110, 90)        # a lit lamp is strongly coloured
+LAMP_SAT_HI = (180, 255, 255)
+HOUSING_MAX_V = 95                # the lamp sits in a near-black housing
+HOUSING_PAD = 6                   # px ring sampled around the blob
+RED_BANDS = ((0, 10), (170, 180))
+YELLOW_BAND = (15, 32)
+GREEN_BAND = (55, 85)
+LAUNCH_TIMEOUT = 25.0             # s: never deadlock if the lamp is unreadable
+# Where to stop for a red. Holding the instant a red is read stops the car wherever
+# it first sees the lamp, which in trace20 was 12.6 s of standstill and metres short
+# of the line. The start frame is the reference for "at the line": sitting on the
+# checkerboard at the start, the lamp measures 18x18 px (251 px^2) with its top at
+# row 96. Ten-odd metres back, on the approach frames, it is 14-16 px (160-202 px^2)
+# with its top at row 155-157. So the lamp rising up the frame is the distance gauge.
+LAMP_FAR_ROW = 160                # lamp top here: still well short of the line
+LAMP_STOP_ROW = 100               # lamp top here: at the line (start frame: 96)
+LAMP_STOP_AREA = 240              # px^2 that also means at the line (start: 251)
+
+TELEMETRY_PERIOD = 1.0            # seconds between status log lines
+# Per-tick trace for tuning. Off unless ORDA_TRACE names a file, so the
+# grading environment never writes anything: 1 Hz telemetry cannot tell a
+# control oscillation from a jumpy measurement, and 20 Hz can.
+TRACE_PATH = os.environ.get('ORDA_TRACE')
+
+
+def decode_rgb(msg):
+    """Image message -> (h, w, 3) uint8 RGB, honouring row stride."""
+    if msg.encoding != 'rgb8':
+        return None
+    flat = np.frombuffer(bytes(msg.data), dtype=np.uint8)
+    rows = flat.reshape(msg.height, msg.step)
+    trimmed = rows[:, :msg.width * 3]
+    return np.ascontiguousarray(trimmed).reshape(msg.height, msg.width, 3)
+
+
+def mask_runs(mask, min_len, gap=0):
+    """Runs of a 1-D boolean mask, bridging gaps of at most `gap` pixels."""
+    idx = np.flatnonzero(mask)
+    if idx.size == 0:
+        return []
+    breaks = np.flatnonzero(np.diff(idx) > gap + 1)
+    out = []
+    start = 0
+    for stop in list(breaks) + [idx.size - 1]:
+        seg = idx[start:stop + 1]
+        if seg.size >= min_len:
+            out.append((int(seg[0]), int(seg[-1])))
+        start = stop + 1
+    return out
+
+
+def pick_run(runs, anchor, max_dist=None):
+    """The run containing anchor, else the nearest one within max_dist.
+
+    Without the distance limit a row with no real road in reach latches onto
+    whatever dark sliver is nearest: in the corner that kept throwing the car
+    off, y=270 jumped to a 56 px strip at x=0 and y=230 jumped back to x=408,
+    345 px away. The aim point is better left unset for that row.
+    """
+    for start, stop in runs:
+        if start <= anchor <= stop:
+            return start, stop
+    if not runs:
+        return None
+    best = min(runs, key=lambda r: abs(0.5 * (r[0] + r[1]) - anchor))
+    if max_dist is not None and abs(0.5 * (best[0] + best[1]) - anchor) > max_dist:
+        return None
+    return best
+
+
+class HanyangAutonomy(Node):
+    def __init__(self):
+        super().__init__('hanyang_autonomy')
+        self.image = self.scan = self.sensor_stamp = None
+        self.speed_mps = 0.0
+        self.sequence = 0
+
+        self.steering = 0.0        # last commanded steering, for the slew limit
+        self.last_error = 0.0
+        self.last_error_time = None
+        self.error_history = collections.deque()
+        self.integral = 0.0
+        self.steer_target = 0.0
+        self.lane_error = 0.0
+        self.curvature = 0.0
+        self.rows_seen = 0
+        self.clearance = math.inf
+        self.track = None          # obstacle held across corridor flicker
+        self.track_time = 0.0
+        self.track_held = False    # this tick's range is coasted, not seen
+        self.stopped_since = 0.0   # when an obstacle stop began, for recovery
+        self.watch = math.inf      # nearest thing in the wide brake-only band
+        self.lamp_row = None       # lamp top row: how close the line is
+        self.lamp_area = 0
+        self.at_line = False       # held at the stop line until a green shows
+        self.avoid = 0.0           # radians of pass angle, for the trace
+        self.light_hold = True     # start line: assume we must wait
+        self.light = '-'           # last classified lamp state, for telemetry
+        self.launched = False      # set once green has actually been seen
+        self.start_time = time.monotonic()
+        self.target_speed = 0.0
+        self.fail_logged = 0.0
+        self.raw_error = 0.0
+        self.yellow_x = float('nan')
+        self.trace = None
+        self.trace_flushed = 0.0
+        if TRACE_PATH:
+            try:
+                self.trace = open(TRACE_PATH, 'w')
+                self.trace.write(
+                't,rows,raw_err,err,curv,steer,cmd,actual,clear,lamp,yellow_x,'
+                'avoid,held\n')
+                self.get_logger().info('tracing per tick to {}'.format(TRACE_PATH))
+            except Exception as exc:
+                self.get_logger().warn('trace disabled: {!r}'.format(exc))
+                self.trace = None
+
+        self.create_subscription(Image, '/orda/camera/front/image_raw', self.on_image, qos_profile_sensor_data)
+        self.create_subscription(LaserScan, '/orda/scan', self.on_scan, qos_profile_sensor_data)
+        self.create_subscription(Float32, '/orda/vehicle/speed', self.on_speed, qos_profile_sensor_data)
+        self.publisher = self.create_publisher(OrdaDriveCommand, '/orda/vehicle/command', 1)
+        self.create_timer(0.05, self.tick)  # Recommended command rate: 20 Hz.
+        self.create_timer(TELEMETRY_PERIOD, self.report)
+
+    # ------------------------------------------------------------ sensors
+    def remember_stamp(self, stamp):
+        if self.sensor_stamp is None or (stamp.sec, stamp.nanosec) > (self.sensor_stamp.sec, self.sensor_stamp.nanosec):
+            self.sensor_stamp = stamp
+
+    def on_image(self, msg):
+        self.image = msg
+        self.remember_stamp(msg.header.stamp)
+
+    def on_scan(self, msg):
+        self.scan = msg
+        self.remember_stamp(msg.header.stamp)
+
+    def on_speed(self, msg):
+        self.speed_mps = msg.data
+
+    # ------------------------------------------------------------ vision
+    def road_offset(self, rgb):
+        """Steering error from the drivable area.
+
+        Walks the scan rows bottom-up, following the run of road-coloured
+        pixels the vehicle sits in. Returns (error, curvature, rows_used);
+        a positive error means the road centre is right of the vehicle.
+        """
+        hsv_full = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        self.yellow_x = float('nan')   # stale values would misread the trace
+        anchor = IMAGE_CENTRE
+        near, far = [], []
+        rows_used = 0
+
+        for row in SCAN_ROWS:
+            lo = max(0, row - BAND)
+            hi = min(rgb.shape[0], row + BAND + 1)
+            if lo >= hi:
+                continue
+            hsv = hsv_full[lo:hi]
+            sat = hsv[..., 1].min(axis=0)          # darkest/greyest of the band
+            val = hsv[..., 2].min(axis=0)
+            hue = np.median(hsv[..., 0], axis=0)   # a band min means nothing on hue
+            road = (((val <= ROAD_MAX_V) & (sat <= ROAD_MAX_S))
+                    | ((val <= SHADOW_MAX_V) & (sat <= SHADOW_MAX_S)
+                       & (hue >= SHADOW_HUE[0]) & (hue <= SHADOW_HUE[1])))
+
+            run = pick_run(mask_runs(road, MIN_ROAD_RUN, GAP_MERGE), anchor, RUN_MAX_DIST)
+            if run is None:
+                continue
+            start, stop = run
+
+            if stop - start < MIN_ROAD_RUN:
+                continue
+
+            # A run wider than one lane spans the oncoming side too, so its
+            # centre is not where we drive. Keep the aim point near the one
+            # the row below produced instead of chasing the blob centre.
+            centre = 0.5 * (start + stop)
+            centre = max(anchor - ANCHOR_SLEW, min(anchor + ANCHOR_SLEW, centre))
+            centre = max(float(start), min(float(stop), centre))
+
+            # Centre-line position, for the trace only. Measured against the
+            # aim point the row below produced, so a dash on the far side of
+            # the road is not mistaken for ours.
+            if row == YELLOW_REPORT_ROW:
+                ylo = max(0, row - YELLOW_ROW_BAND)
+                yhi = min(rgb.shape[0], row + YELLOW_ROW_BAND + 1)
+                ymask = cv2.inRange(hsv_full[ylo:yhi], np.array(YELLOW_LO, np.uint8),
+                                    np.array(YELLOW_HI, np.uint8)).max(axis=0) > 0
+                yruns = mask_runs(ymask, 3, 6)
+                if yruns:
+                    best = min(yruns, key=lambda r: abs(0.5 * (r[0] + r[1]) - anchor))
+                    ymid = 0.5 * (best[0] + best[1])
+                    if abs(ymid - anchor) <= YELLOW_NEAR:
+                        self.yellow_x = ymid
+            anchor = centre
+            rows_used += 1
+            # The middle of the drivable area, whatever paint crosses it: the
+            # point furthest from both edges of the road, and so the one that
+            # keeps the most room before the car could leave the carriageway,
+            # which is the only thing here that is actually scored.
+            aim = centre
+            # Fixed scale, not the run width: a narrow run (road half hidden by
+            # a kerb or a stopped car) would otherwise blow the error up to 6+.
+            entry = (aim - IMAGE_CENTRE) / ERROR_SCALE_PX
+            entry = max(-ERROR_CLAMP, min(ERROR_CLAMP, entry))
+            # Every used row must land in a bucket, or both averages can come
+            # back empty while rows_used > 0 and the error becomes None.
+            if row >= NEAR_ROW:
+                near.append(entry)
+            else:
+                far.append(entry)
+
+        if rows_used == 0:
+            return 0.0, 0.0, 0
+        near_err = sum(near) / len(near) if near else None
+        far_err = sum(far) / len(far) if far else None
+        if near_err is None:
+            error, curvature = far_err, 0.0
+        elif far_err is None:
+            error, curvature = near_err, 0.0
+        else:
+            error = FAR_WEIGHT * far_err + (1.0 - FAR_WEIGHT) * near_err
+            curvature = far_err - near_err
+        return float(error), float(curvature), rows_used
+
+    def light_state(self, rgb):
+        """'red' / 'yellow' / 'green' for the nearest lamp, else None.
+
+        Hue is classified by counting pixels per band rather than averaging:
+        red sits on both sides of the 0/180 wrap, so its mean is meaningless.
+        """
+        top = rgb[:LAMP_ROW_MAX]
+        hsv = cv2.cvtColor(top, cv2.COLOR_RGB2HSV)
+        value = hsv[..., 2]
+        mask = cv2.inRange(hsv, np.array(LAMP_SAT_LO, np.uint8), np.array(LAMP_SAT_HI, np.uint8))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        height, width = value.shape
+        best = None
+        for i in range(1, count):
+            x, y, w, h, area = stats[i]
+            if not LAMP_AREA[0] <= area <= LAMP_AREA[1] or w == 0 or h == 0:
+                continue
+            if not LAMP_ASPECT[0] <= w / float(h) <= LAMP_ASPECT[1]:
+                continue
+            if area / float(w * h) < LAMP_FILL:
+                continue
+            # A lamp is set in a near-black housing; a painted wall is not.
+            x0, y0 = max(0, x - HOUSING_PAD), max(0, y - HOUSING_PAD)
+            x1, y1 = min(width, x + w + HOUSING_PAD), min(height, y + h + HOUSING_PAD)
+            ring = value[y0:y1, x0:x1].astype(np.int32).sum() - value[y:y + h, x:x + w].astype(np.int32).sum()
+            ring_px = (y1 - y0) * (x1 - x0) - w * h
+            if ring_px <= 0 or ring / float(ring_px) > HOUSING_MAX_V:
+                continue
+            if best is None or area > best[0]:
+                best = (area, i, x, y, w, h)
+        if best is None:
+            self.lamp_row = None
+            self.lamp_area = 0
+            return None
+
+        _, index, x, y, w, h = best
+        self.lamp_row = int(y)        # how far up the frame it sits: our range gauge
+        self.lamp_area = int(best[0])
+        hue = hsv[y:y + h, x:x + w, 0][labels[y:y + h, x:x + w] == index]
+        if hue.size == 0:
+            return None
+        red = sum(int(((hue >= lo) & (hue < hi)).sum()) for lo, hi in RED_BANDS)
+        yellow = int(((hue >= YELLOW_BAND[0]) & (hue < YELLOW_BAND[1])).sum())
+        green = int(((hue >= GREEN_BAND[0]) & (hue < GREEN_BAND[1])).sum())
+        top_count = max(red, yellow, green)
+        if top_count < 0.4 * hue.size:
+            return None
+        if top_count == red:
+            return 'red'
+        return 'yellow' if top_count == yellow else 'green'
+
+    # ------------------------------------------------------------ lidar
+    def path_obstacle(self):
+        """What blocks the driving corridor, and which way round it.
+
+        Returns (distance, pass_lateral): metres to the nearest return inside
+        the corridor, inf when it is clear, and the sideways offset - positive
+        to the left - that would take the car past it. pass_lateral is None
+        when neither side has room, which is the one case left that has to be
+        answered with the brake.
+        """
+        scan = self.scan
+        self.watch = math.inf
+        if scan is None or len(scan.ranges) == 0:
+            return math.inf, None
+        ranges = np.asarray(scan.ranges, dtype=np.float32)
+        angles = scan.angle_min + np.arange(ranges.size, dtype=np.float32) * scan.angle_increment
+        keep = (np.isfinite(ranges) & (ranges >= scan.range_min)
+                & (ranges <= scan.range_max) & (np.cos(angles) > 0.0))
+        if not keep.any():
+            return math.inf, None
+        ranges, angles = ranges[keep], angles[keep]
+        forward = ranges * np.cos(angles)
+        lateral = ranges * np.sin(angles)        # positive to the left
+
+        near = (forward > MIN_FORWARD) & (forward <= OBSTACLE_LOOK)
+        # Swing the corridor into the bend rather than along the nose. Positive
+        # curvature is a road bending right and lateral is positive to the
+        # left, so the centre of the corridor moves to negative lateral as the
+        # road turns right.
+        swing = self.curvature
+        swing = 0.0 if abs(swing) <= CORRIDOR_SWING_DEAD else math.copysign(
+            abs(swing) - CORRIDOR_SWING_DEAD, swing)
+        swing = CORRIDOR_SWING * swing
+        swing = max(-CORRIDOR_SWING_MAX, min(CORRIDOR_SWING_MAX, swing))
+        centre = -math.tan(swing) * forward
+        corridor = CORRIDOR_HALF + CORRIDOR_FLARE * forward
+        blocking = near & (np.abs(lateral - centre) <= corridor)
+
+        # The wider brake-only band. Read before the corridor test returns, so
+        # something beside the corridor still slows us even when nothing is in it.
+        watch = near & (forward <= WATCH_RANGE) & (np.abs(lateral - centre) <= WATCH_HALF)
+        self.watch = float(forward[watch].min()) if watch.any() else math.inf
+
+        if not blocking.any():
+            return math.inf, None
+        order = np.flatnonzero(blocking)
+        hit = int(order[int(np.argmin(forward[order]))])
+        distance = float(forward[hit])
+
+        # Walk out from the ray that found it while the range keeps stepping
+        # smoothly, so the body's own width is what gets measured and the
+        # road showing past its edge is not counted as part of it.
+        lo = hi = hit
+        while lo > 0 and abs(float(forward[lo - 1] - forward[lo])) <= SAME_OBJECT:
+            lo -= 1
+        while hi + 1 < forward.size and abs(float(forward[hi + 1] - forward[hi])) <= SAME_OBJECT:
+            hi += 1
+        right_edge = float(lateral[lo:hi + 1].min())
+        left_edge = float(lateral[lo:hi + 1].max())
+
+        # The next thing out beyond each edge, at a range worth minding: a
+        # kerb, a wall, or the second car of a queue two abreast.
+        beside = near & (forward <= distance + 4.0)
+        outer_right = beside & (lateral < right_edge)
+        outer_left = beside & (lateral > left_edge)
+        gap_right = (right_edge - float(lateral[outer_right].max())
+                     if outer_right.any() else SIDE_LIMIT)
+        gap_left = (float(lateral[outer_left].min()) - left_edge
+                    if outer_left.any() else SIDE_LIMIT)
+
+        # Left first, so an even choice goes left: the room on that side is
+        # the oncoming lane, which is road, while the room on the right runs
+        # out at a kerb the LiDAR may be too high to see - and leaving the
+        # carriageway is the one thing that is scored against us.
+        options = []
+        right_target = right_edge - PASS_CLEARANCE
+        left_target = left_edge + PASS_CLEARANCE
+        if gap_left >= PASS_WIDTH and abs(left_target) <= SIDE_LIMIT:
+            options.append((gap_left, left_target))
+        if gap_right >= PASS_WIDTH and abs(right_target) <= SIDE_LIMIT:
+            options.append((gap_right, right_target))
+        if not options:
+            # Neither side has a lane's worth of room. Before falling back on
+            # the brake, see whether this body and the next one out form a gate
+            # the car fits through, and aim at the middle of it.
+            gates = []
+            if outer_left.any():
+                other = float(lateral[outer_left].min())
+                middle = 0.5 * (left_edge + other)
+                if other - left_edge >= GATE_WIDTH and abs(middle) <= SIDE_LIMIT:
+                    gates.append((other - left_edge, middle))
+            if outer_right.any():
+                other = float(lateral[outer_right].max())
+                middle = 0.5 * (right_edge + other)
+                if right_edge - other >= GATE_WIDTH and abs(middle) <= SIDE_LIMIT:
+                    gates.append((right_edge - other, middle))
+            if gates:
+                # The wider gate, and on a tie the one that moves us least.
+                gates.sort(key=lambda gate: (-gate[0], abs(gate[1])))
+                return distance, float(gates[0][1])
+            return distance, None
+        # The roomier side, and on a tie the one that moves us least.
+        options.sort(key=lambda option: (-option[0], abs(option[1])))
+        return distance, float(options[0][1])
+
+    def tracked_obstacle(self):
+        """path_obstacle() with memory: (distance, pass_lateral).
+
+        Keeps the obstacle while the corridor flickers off it, coasting the
+        range in at our own speed, and latches the side chosen to pass it so
+        the wheel is not handed a fresh decision every tick.
+        """
+        distance, pass_lateral = self.path_obstacle()
+        now = time.monotonic()
+        step = now - self.track_time if self.track_time else 0.0
+        self.track_time = now
+        track = self.track
+
+        if math.isfinite(distance):
+            self.track_held = False
+            if track is not None and abs(distance - track['distance']) <= TRACK_MATCH:
+                track['distance'] = distance
+                track['seen'] = now
+                if pass_lateral is not None:
+                    if track['side'] is None:
+                        track['side'] = math.copysign(1.0, pass_lateral)
+                    # Committed to a side; only how far round it may change.
+                    track['lateral'] = math.copysign(abs(pass_lateral), track['side'])
+            else:
+                side = None if pass_lateral is None else math.copysign(1.0, pass_lateral)
+                track = {'distance': distance, 'seen': now,
+                         'lateral': pass_lateral, 'side': side}
+                self.track = track
+            return track['distance'], track['lateral']
+
+        if track is None:
+            self.track_held = False
+            return math.inf, None
+        if now - track['seen'] > TRACK_HOLD:
+            self.track = None
+            self.track_held = False
+            return math.inf, None
+        # Unseen, but the car still closes the gap: coast it in at our speed.
+        track['distance'] -= max(self.speed_mps, 0.0) * step
+        if track['distance'] <= TRACK_PASSED:
+            self.track = None
+            self.track_held = False
+            return math.inf, None
+        self.track_held = True
+        return track['distance'], track['lateral']
+
+    # ------------------------------------------------------------ control
+    def control(self):
+        """Return (target speed m/s, steering -100..100)."""
+        if self.image is None:
+            return 0.0, self.steering
+
+        rgb = decode_rgb(self.image)
+        if rgb is None:
+            return 0.0, self.steering
+
+        raw_error, raw_curvature, rows = self.road_offset(rgb)
+        self.rows_seen = rows
+        self.raw_error = raw_error
+        if rows:
+            # Smooth before steering: a single noisy frame should not swing the
+            # wheel, and the D term below divides by a 50 ms tick.
+            # Weight by how much of the road was actually seen. Through the
+            # sharp right-hander about 23 s after the start the far rows drop
+            # out (7 rows -> 4.1) and the reading jumps to 1.296 - nearly the
+            # clamp - for five seconds. A reading built from half the rows
+            # should not move the steering as hard as a complete one.
+            confidence = float(rows) / len(SCAN_ROWS)
+            gain = ERROR_SMOOTH * confidence
+            self.lane_error += gain * (raw_error - self.lane_error)
+            self.curvature += gain * (raw_curvature - self.curvature)
+        error = self.lane_error           # coasts on the last good reading
+        curvature = self.curvature
+
+        # Rate over a window: a one-tick difference is dominated by jitter and
+        # produced commands the steering rate limit could not follow.
+        now = time.monotonic()
+        self.error_history.append((now, error))
+        while len(self.error_history) > 2 and now - self.error_history[0][0] > DERIV_WINDOW:
+            self.error_history.popleft()
+        old_t, old_e = self.error_history[0]
+        span = now - old_t
+        derivative = (error - old_e) / span if span > 1e-3 else 0.0
+        derivative = max(-DERIV_CLAMP, min(DERIV_CLAMP, derivative))
+        self.last_error = error
+        self.last_error_time = now
+
+        # Not while the car is stopped: the wheel cannot work the error away,
+        # so it only accumulates. In trace13 the car waited six seconds behind
+        # a vehicle, came away with the integral against its clamp - 30 units
+        # of left lock - and drove into the kerb the moment the road cleared.
+        if rows and self.speed_mps > CREEP_SPEED:
+            self.integral += error * span
+            self.integral = max(-INTEGRAL_CLAMP, min(INTEGRAL_CLAMP, self.integral))
+        else:
+            self.integral *= 0.95     # bleed off while it cannot be worked away
+
+        bend_ff = 0.0
+        if abs(curvature) > CURVE_DEADBAND:
+            bend_ff = math.copysign(abs(curvature) - CURVE_DEADBAND, curvature)
+        # What is in the way, and which side we would go round it.
+        self.clearance, pass_lateral = self.tracked_obstacle()
+        self.avoid = 0.0
+        if pass_lateral is not None:
+            # The angle that puts us PASS_CLEARANCE to its side by the time we
+            # are level with it. Positive is to the left, and left is negative
+            # steering, so it comes off the sum.
+            self.avoid = math.atan2(pass_lateral, max(self.clearance, 2.0))
+
+        scale = GAIN_REF_SPEED / max(self.speed_mps, 1.0)
+        scale = max(GAIN_SCALE_MIN, min(GAIN_SCALE_MAX, scale))
+        steering = scale * (STEER_KP * error + STEER_KD * derivative
+                            + STEER_KI * self.integral + STEER_KC * bend_ff
+                            - STEER_KA * self.avoid)
+        if abs(steering) > 100.0:     # anti-windup: stop integrating once saturated
+            self.integral -= error * span
+            steering = max(-100.0, min(100.0, steering))
+
+        # Speed: ease off for road offset, curvature, and anything in front.
+        speed = BASE_SPEED if rows else BLIND_SPEED
+        lost = 1.0 - float(rows) / len(SCAN_ROWS) if rows else 0.0
+        bend = min(1.0, CURVE_GAIN * abs(curvature) + ERROR_SLOW * abs(error)
+                   + ROWS_SLOW * lost)
+        speed -= (speed - MIN_SPEED) * bend
+        lane_speed = speed
+
+        if math.isfinite(self.clearance):
+            if pass_lateral is None:
+                # Nothing to go round, so the brake is all that is left.
+                if self.clearance <= STOP_RANGE:
+                    speed = 0.0
+                elif self.clearance < BRAKE_RANGE:
+                    speed *= (self.clearance - STOP_RANGE) / (BRAKE_RANGE - STOP_RANGE)
+            else:
+                # Ease towards AVOID_SPEED as the gap closes. Dropping straight
+                # to it at BRAKE_RANGE is what put 10.7% of trace14 at 4 m/s
+                # with the pass already decided and the obstacle 20 m away.
+                if self.clearance < BRAKE_RANGE:
+                    span = max(1.0, BRAKE_RANGE - PASS_SPEED_RANGE)
+                    ease = (self.clearance - PASS_SPEED_RANGE) / span
+                    ease = max(0.0, min(1.0, ease))
+                    # Hold most of the speed until the gap is actually short.
+                    # Easing linearly from BRAKE_RANGE put trace17 under an
+                    # obstacle cap for 70.7% of the lap at a mean of 48 km/h,
+                    # and 39.5 s of that was for things over 20 m away.
+                    # Squaring the shortfall keeps the late braking - about 12
+                    # m/s at 15 m, 6.6 at 10, AVOID_SPEED at 8 - and hands the
+                    # long approach back: 59 -> 67 km/h on those far ticks.
+                    ease = 1.0 - (1.0 - ease) ** 2
+                    speed = min(speed, AVOID_SPEED + ease * (speed - AVOID_SPEED))
+                if self.clearance <= BLOCKED_STOP:
+                    # A side to pass on is known, so creep and steer rather
+                    # than stop: stopping here is what ended the last two runs.
+                    speed = min(speed, CRAWL_SPEED)
+            if self.track_held:
+                # A coasted range is a guess, not a measurement, so it may hold
+                # the car down to the pass speed but must never stop it. The
+                # guess closes at our own speed and goes on closing after the
+                # obstacle has in fact gone by: in trace15 it walked the cone
+                # gate's range from 4.6 m down to BLOCKED_STOP and stalled the
+                # car at 1.0 m between the cones, which is the one place where
+                # stopping is worse than carrying on through.
+                # Dropped to CRAWL_SPEED for one run while AVOID_SPEED was up
+                # at 5.5, and left there by mistake after AVOID_SPEED went
+                # back to 4.0. trace25 is what that cost: 19.1 s stopped at
+                # obstacles and 10.9 s stuck outright, because a held track
+                # now ground the car down to 1.5 m/s and it took forever to
+                # clear anything. The floor is the pass speed.
+                speed = max(speed, min(AVOID_SPEED, lane_speed))
+
+        # Anything close to our line, in or out of the driving corridor.
+        if math.isfinite(self.watch):
+            speed = min(speed, WATCH_SPEED)
+
+        # Wait for an actual green before the first move (v2 penalises leaving
+        # early by +10 s), then stop again for any red or yellow ahead. The
+        # timeout only exists so an unreadable lamp cannot strand us forever.
+        state = self.light_state(rgb)
+        self.light = state or '-'
+        if not self.launched:
+            if state == 'green':
+                self.launched = True
+            elif state is None and time.monotonic() - self.start_time > LAUNCH_TIMEOUT:
+                self.launched = True
+        if state == 'green':
+            self.at_line = False          # the lamp that held us has let us go
+        self.light_hold = (not self.launched) or state in ('red', 'yellow') or self.at_line
+        if self.light_hold:
+            if not self.launched:
+                speed = 0.0
+            else:
+                # Roll up to the line and stop on it rather than wherever the
+                # lamp was first read. Once we are there the hold latches: at
+                # the line the lamp is near the top of the frame and the next
+                # metre takes it out of view altogether, and losing sight of a
+                # red is not permission to cross it.
+                near = 0.0
+                if self.lamp_row is not None:
+                    near = ((LAMP_FAR_ROW - self.lamp_row)
+                            / float(LAMP_FAR_ROW - LAMP_STOP_ROW))
+                    near = max(0.0, min(1.0, near))
+                    if self.lamp_area >= LAMP_STOP_AREA:
+                        near = 1.0
+                if self.at_line or near >= 0.98:
+                    self.at_line = True
+                    speed = 0.0
+                else:
+                    speed = min(speed, lane_speed * (1.0 - near))
+
+        # Getting out of a standstill. The remaining full stop is the one for
+        # an obstacle with no way round it, and a stopped car sees the same
+        # frame and the same range for ever - so that stop has to break itself.
+        # Creeping with extra lock toward whichever side was last thought
+        # passable turns a dead run into a slow one; if it really is a wall,
+        # 1.5 m/s into it costs nothing the stop was not already costing.
+        if speed <= 0.0 and not self.light_hold:
+            if not self.stopped_since:
+                self.stopped_since = time.monotonic()
+            elif time.monotonic() - self.stopped_since > STUCK_TIME:
+                speed = CRAWL_SPEED
+                side = pass_lateral or self.avoid or 1.0
+                steering -= math.copysign(STUCK_STEER, side)
+                steering = max(-100.0, min(100.0, steering))
+        else:
+            self.stopped_since = 0.0
+
+        return speed, steering
+
+    def report(self):
+        """One status line per second, so a run can be debugged from the log.
+
+        Wrapped: an exception raised in a timer callback propagates out of
+        rclpy.spin and kills the node, which costs the whole run.
+        """
+        try:
+            clear = 'inf' if math.isinf(self.clearance) else '{:.1f}'.format(self.clearance)
+            self.get_logger().info(
+                'rows={} err={:+.3f} curv={:+.3f} steer={:+.1f} cmd={:.2f} actual={:.2f}'
+                ' clear={} avoid={:+.3f} lamp={} hold={} launched={}'.format(
+                    self.rows_seen, self.lane_error, self.curvature, self.steering,
+                    self.target_speed, self.speed_mps, clear, self.avoid, self.light,
+                    self.light_hold, self.launched))
+        except Exception as exc:
+            self.get_logger().warn('report() failed: {!r}'.format(exc))
+
+    def write_trace(self):
+        """Append one per-tick row when ORDA_TRACE is set; never fatal."""
+        if self.trace is None:
+            return
+        try:
+            now = time.monotonic()
+            self.trace.write(
+                '{:.3f},{},{:+.4f},{:+.4f},{:+.4f},{:+.2f},{:.2f},{:.2f},{:.1f},{},{:.1f},'
+                '{:+.4f},{}\n'.format(
+                    now - self.start_time, self.rows_seen, self.raw_error, self.lane_error,
+                    self.curvature, self.steering, self.target_speed, self.speed_mps,
+                    999.0 if math.isinf(self.clearance) else self.clearance, self.light,
+                    self.yellow_x, self.avoid, 1 if self.track_held else 0))
+            if now - self.trace_flushed > 1.0:
+                self.trace.flush()
+                self.trace_flushed = now
+        except Exception:
+            self.trace = None
+
+    def tick(self):
+        if self.sensor_stamp is None:
+            return
+        try:
+            speed, steering = self.control()
+        except Exception as exc:      # never let one frame kill the node
+            now = time.monotonic()
+            if now - self.fail_logged > 2.0:
+                self.get_logger().warn('control() failed: {!r}'.format(exc))
+                self.fail_logged = now
+            speed, steering = 0.0, self.steering
+
+        if not math.isfinite(speed) or not math.isfinite(steering):
+            speed = steering = 0.0
+
+        # Smooth the target first, then rate-limit: the simulator clips change
+        # to 200 units/s, and a target that jumps past that just leaves the
+        # wheel chasing a command it can never reach.
+        self.steer_target += STEER_TARGET_SMOOTH * (steering - self.steer_target)
+        delta = max(-STEER_SLEW, min(STEER_SLEW, self.steer_target - self.steering))
+        self.steering += delta
+        self.target_speed = speed
+        self.write_trace()
+
+        msg = OrdaDriveCommand()
+        msg.header.stamp = self.sensor_stamp
+        msg.header.frame_id = 'base_link'
+        self.sequence += 1
+        msg.sequence = self.sequence
+        msg.target_speed_mps = float(speed)
+        msg.steering_command = float(self.steering)
+        self.publisher.publish(msg)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = HanyangAutonomy()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
