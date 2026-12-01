@@ -287,7 +287,37 @@ DERIV_CLAMP = 1.5
 # this lifts the corners too, which is wanted this time - the pair of gain
 # changes above exist to make that speed holdable. Modelled over the
 # recorded laps: lap 1 about 40.4 s -> 36.2 s, corners 12.4 -> 16.2 m/s.
-BASE_SPEED = 19.44                # m/s on a straight (max allowed 22.22)
+# 19.44 -> 22.22 on 2026-12-01, the vehicle's top speed, asked for and
+# allowed: the rulebook sets no speed limit and no over-speed penalty.
+# This is the fourth attempt at the number and the first with a reason the
+# earlier three did not have. All of them ran on a loop whose wheel trailed
+# the error by 0.20-0.25 s; STEER_TARGET_SMOOTH 0.6 took that to 0.15 s and
+# |error| p95 from 0.470 to 0.369. On that loop the bend term has since been
+# cut twice (ERROR_SLOW 0.8 -> 0.5 -> 0.4, CURVE_GAIN 0.4 -> 0.3) and the
+# line held BOTH times - wheel movement per tick fell rather than rose. The
+# failure logged above was line-holding, and line-holding is what changed.
+# The gain of being faster is now measured, not hoped for: the pedestrian
+# fires at 58.9-59.2 s, and runs that were past ~595 m by then did not meet
+# it. Runs 108-110 cleared it at 620-654 m and all three came home clean.
+# GAIN_SCALE_MIN must come down with this - see the note there.
+#
+# DRIVEN and KEPT, runs 111/112/113, on the user's call against the reading
+# below. The numbers, so the next person decides with them rather than
+# without: 65.11 s clean, then a DNF at 69.19 s with +5 s for the stopped
+# VEHICLE at 56.9 s, then 70.82 s clean. Against runs 108/109/110 at 19.44,
+# which were 65.45 / 70.22 / 70.76 and clean all three, the peak moved
+# 65.45 -> 65.11 s - 0.34 s, inside the noise - and one run in three did not
+# finish. Only the best run is submitted, so the variance costs an attempt
+# rather than the score.
+# What IS new, and is why this is no longer the same experiment: it did not
+# fail on line. |error| p95 went 0.394 -> 0.366 and wheel movement per tick
+# 1.91 -> 1.77, both BETTER, and the car genuinely used the speed (top 19.1
+# -> 21.9 m/s). The first three attempts all failed by losing the line and
+# this one did not; the lag fix did what was claimed for it.
+# What is left is the stopped vehicle. Arriving at it faster is how three of
+# the four attempts have ended, and it is now the only thing this costs.
+# Fix that and the speed is free; until then expect a DNF in three.
+BASE_SPEED = 22.22                # m/s on a straight (the vehicle's cap)
 MIN_SPEED = 3.0                   # TUNE: m/s through a bend
 # Every gain above was fitted against a 6-7 m/s trace. Lateral travel per
 # unit of steering grows with speed, so carrying those numbers up to 11 m/s
@@ -304,7 +334,12 @@ GAIN_REF_SPEED = 7.0              # m/s the gains above were fitted at
 # working before the top of the speed range and the loop runs hotter than
 # the speed its gains were fitted at - which is the weave they were fitted
 # to kill. At BASE_SPEED 19.44 that ratio is 0.360.
-GAIN_SCALE_MIN = 0.35             # must be <= GAIN_REF_SPEED / BASE_SPEED (0.360)
+# 0.30, tied to BASE_SPEED 22.22: the constraint is GAIN_SCALE_MIN <=
+# GAIN_REF_SPEED / BASE_SPEED, and that ratio is 7.0 / 22.22 = 0.315. At
+# 0.35 the scaling would stop before the top of the speed range and run the
+# loop hotter than the speed its gains were fitted at - the weave they were
+# fitted to kill. If BASE_SPEED ever goes back to 19.44, this goes to 0.35.
+GAIN_SCALE_MIN = 0.30             # must be <= GAIN_REF_SPEED / BASE_SPEED (0.315)
 GAIN_SCALE_MAX = 1.30
 CREEP_SPEED = 0.5                 # m/s below which the wheel cannot work
 # Curvature here is (far error - near error); on a normal road it sits around
@@ -361,7 +396,14 @@ CREEP_SPEED = 0.5                 # m/s below which the wheel cannot work
 # corner is to be taken faster, the line has to hold first.
 # REVERTED to 0.4 on that evidence, 2026-12-01. The 0.2 experiment and its
 # numbers are kept above so it is not retried blind.
-CURVE_GAIN = 0.4
+# 0.4 -> 0.3, same day, and the reason the 0.2 result does not forbid it:
+# that attempt ran BEFORE the lag fix, on a loop whose wheel trailed the
+# error by 0.20-0.25 s. STEER_TARGET_SMOOTH 0.6 took that to 0.15 s and
+# |error| p95 from 0.470 to 0.369, so the line can now pay for speed that
+# it could not pay for then - which ERROR_SLOW 0.5 then demonstrated.
+# It also has to move for ERROR_SLOW to reach 0.4: the invariant is
+# ERROR_SLOW > CURVE_GAIN, and it is kept rather than argued away.
+CURVE_GAIN = 0.3
 # Halved: the carriageway is two lanes and crossing paint is not scored, so
 # being off the exact middle is not the emergency this treated it as. It
 # still slows for a large error, just not for the ordinary wander of running
@@ -397,7 +439,30 @@ CURVE_GAIN = 0.4
 # gain back. The order is the whole difference. Run 105 is the outlier
 # and is not a counter-example: it drew the pedestrian twice (+30 s) and
 # its lap 1 of 55.6 s is that event, not the tuning.
-ERROR_SLOW = 0.5                  # weight on |error| in the same bend term
+# 0.5 -> 0.4 with CURVE_GAIN 0.4 -> 0.3, asked for as more speed, and the
+# rulebook allows it: no speed limit, no over-speed penalty.
+# There is a measured target behind it. The pedestrian fires at 58.9-59.2 s
+# in eight of the runs here, so what decides a +15 s is where the car is at
+# that moment. Integrating the traces to t=59: the runs that were hit got
+# 582-595 m, the clean ones 587-613 m, and the only run clear of the
+# overlap is 106 at 612.6 m. Being reliably past wants about 4% more
+# distance by then - mean speed 10.0 -> 10.4 m/s. Not a cure: pedestrians
+# also fire at 19.0, 41.6 and 76.6 s, so this moves where the car is when
+# one appears rather than removing the hazard.
+# Replayed over trace105/106/107 the pair takes the corner lane target from
+# a median 14.05 to 15.27 m/s and the overall mean 16.60 to 17.21, with the
+# bend term still never reaching 1.0.
+# DRIVEN, runs 108/109/110, and it is the best result this course has had:
+#   65.45 / 70.22 / 70.76 s, 0 penalties and 0 recoveries on ALL THREE
+#   against 70.89 / 89.47 / 105.10 at ERROR_SLOW 0.5
+#   mean speed   10.3 -> 10.96 m/s     corner  9.46 -> 10.38
+#   |error| med  0.127 -> 0.139        p95     0.400 -> 0.394
+#   wheel/tick   2.07 -> 1.91          slew    2.07% -> 1.24%
+# The line held - wheel movement per tick went DOWN, so there is no weave
+# being paid for here - and the distance-at-59 s prediction came true: 653.6,
+# 619.9 and 627.9 m against a hit/clean boundary around 590-595, and not one
+# of the three met the pedestrian.
+ERROR_SLOW = 0.4                  # weight on |error| in the same bend term
 # Rows lost means the drivable run broke up - a kerb, a narrowing, or
 # something standing in the road - and the camera reports it before the LiDAR
 # corridor does. It was put in to catch the cone gate; the rulebook makes that

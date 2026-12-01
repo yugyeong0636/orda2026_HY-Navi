@@ -25,5 +25,6 @@ __pycache__/
 trace*.csv
 scans.csv
 ORDA_Qualifier/race-run*.json
+ORDA_Qualifier/race-run/
 sensors/
 sensors2/
