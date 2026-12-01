@@ -1,0 +1,69 @@
+services:
+  ros:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: orda-qualifier:1.0.0
+    user: "10001:10001"
+    environment:
+      ROS_HOME: /tmp/ros
+      ROS_LOG_DIR: /tmp/ros/log
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    ports: ["127.0.0.1:10000:10000"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "from pathlib import Path; import sys; sys.exit(not any(line.split()[1].endswith(':2710') and line.split()[3]=='0A' for line in Path('/proc/net/tcp').read_text().splitlines()[1:]))"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+    networks:
+      competition:
+        interface_name: eth0
+        ipv4_address: 172.29.42.2
+      unity_link:
+        interface_name: eth1
+    command: ["bash","-lc","source /opt/ros/jazzy/setup.bash && source /opt/orda_ws/install/setup.bash && ros2 launch orda_runtime runtime.launch.py"]
+  participant:
+    image: orda-qualifier:1.0.0
+    user: "10001:10001"
+    dns: ["127.0.0.1"]
+    environment:
+      ROS_HOME: /tmp/ros
+      ROS_LOG_DIR: /tmp/ros/log
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    cpus: 4
+    mem_limit: 4g
+    tmpfs:
+      - /tmp
+      - /workspace:exec,nosuid,nodev,size=1073741824,uid=10001,gid=10001
+    networks:
+      competition:
+        interface_name: eth0
+    volumes:
+      - ./ros2_ws/src/hanyang_autonomy:/submission/hanyang_autonomy:ro
+    command:
+      - bash
+      - -lc
+      - |
+        source /opt/ros/jazzy/setup.bash
+        source /opt/orda_ws/install/setup.bash
+        mkdir -p /workspace/participant_ws/src
+        cp -R /submission/hanyang_autonomy /workspace/participant_ws/src/hanyang_autonomy
+        cd /workspace/participant_ws
+        colcon build --packages-select hanyang_autonomy
+        source install/setup.bash
+        exec ros2 run orda_runtime supervise
+networks:
+  competition:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.42.0/24
+          ip_range: 172.29.42.128/25
+  unity_link:
+    driver: bridge
