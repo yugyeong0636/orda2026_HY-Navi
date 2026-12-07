@@ -673,7 +673,7 @@ XWALK_MIN_ROAD = 0.55             # the strip must still be mostly asphalt
 # Note what this means for AVOID_SPEED: at 2.2 the avoid branch was never
 # the one running, so raising AVOID_SPEED protected nothing. Narrowing the
 # corridor opens that branch again, and AVOID_SPEED starts to matter.
-CORRIDOR_HALF = 2.5               # m: half the body, plus a margin
+CORRIDOR_HALF = 2.2               # m: half the body, plus a margin
 # A straight tube along the current heading is not the path the car takes. In
 # trace14 it held an obstacle at 22.6 m - outside  through a left-hander, and
 # found it again at 3.3 m: the entire 17.6 -> 3.3 the brake range, so no brake
@@ -1086,10 +1086,67 @@ CONE_LAP = 2                      # the lap the cone section opens on
 # shut, there are no vertical stripes there to find, and 8 of them means
 # the way in is open.
 #
-# Still unseen live: the gate OPEN. Run 132 ended at 215 m - 14 m past the
-# entrance, on the stopped vehicle - so lap 2 never happened.
 # [한글] 1랩에서 차단기가 닫힌 상태를 실제로 녹화해 확인함(검출 0).
-#        열린 상태는 아직 실주행으로 확인하지 못함.
+#
+# AND ON LAP 2, 2026-12-07 (run 133), the other half of the proof. Same
+# recorder, same detector on every frame, one run that reached lap 2:
+#
+#   lap 1, gate shut    0 detections in 134 frames over the whole lap;
+#                       longest chain anywhere 6, at 196 m - the shut gate
+#   lap 2, gate open    105 detections in 194 frames, 8-10 bands
+#
+# 6 against 8-10 is the entire margin the threshold has, and it is now
+# measured on real frames of both states at the same place rather than on
+# synthetic ones. The 105 were checked by eye: every one is the striped
+# post itself, none is the cone field, a kerb or a wall.
+#
+# The surprise is the RANGE. The post is picked up 88 m out, a sliver 6 px
+# to a stripe seen across the infield, and held all the way in to 31 px
+# alongside. So bands >= 8 means THE WAY IN IS OPEN, not YOU ARE AT THE
+# ENTRANCE. The stripe width is the range signal; the band count is not.
+#
+# The 30 m disagreement first read off these frames was not real, and
+# the correction is worth keeping because the trap will come back. Lap 1
+# puts the entrance at 197 m and lap 2 appears to put it at 167 m, but
+# those are two different events: 197 m is the closest pass, and 167 m is
+# where the post stops being DETECTED, which happens while it is still
+# 20-30 m ahead because the stripes grow past BOOM_BAND_PX's 48 px ceiling
+# and the chain no longer fits the search band. frame_0265 of run 133, at
+# 179 m, has the post filling the left of the frame at 0 bands. The two
+# origins agree: the lap measured sighting to sighting is 376.5 m over 15
+# laps (371-381), against LAP_LENGTH's 375.
+# [한글] 2랩에서 열린 차단기를 실제로 검출함(105프레임, 8-10밴드).
+#        단 88 m 앞에서부터 잡히므로 '입구 도착'이 아니라
+#        '입구 열림' 신호임. 거리는 줄무늬 두께(px)로 판단해야 함.
+#        처음에 "랩1·랩2 기준점이 30 m 어긋난다"고 적었는데 틀렸음.
+#        197 m는 최근접 지점, 167 m는 검출이 끊기는 지점(줄무늬가
+#        48 px를 넘어 탐색 범위를 벗어남)으로, 서로 다른 사건임.
+#        랩 길이는 게이트 관측 간격으로 15랩 평균 376.5 m.
+#
+# THE STANDSTILL IS NOT THE LAP BOUNDARY, 2026-12-07. The car does stop
+# dead at the start/finish line on nearly every run, and it is tempting
+# to read that as the lap rolling over: it is a red light, right at the
+# line, and it looks exact on a single run. Replayed over the 36 traces
+# that have a race-run JSON beside them, against the simulator's own lap
+# times, it is not exact and not safe:
+#
+#   stop (the car halts)        leads the true boundary by 4.0 s - the
+#                               light's hold. Never within 1 s.
+#   go (it moves off again)     leads it by 1.0-1.2 s, remarkably steady,
+#                               but still every run outside 1 s
+#   band (what lap.py does)     24 of 25 within 0.32 s
+#
+# And it has three failure modes the band does not. The light is not
+# always red: run 95 went through green and never stopped at all, so the
+# rule never fires and the lap never rolls. A 0.1 s blip at 360 m in run
+# 117 fires it 8 s early. Worst, a collision is a standstill too, and the
+# tuning as it stands halts the car at 215-267 m on LAP 1 in six runs
+# (125, 126, 129-132) - a bare speed==0 rule calls every one of those
+# lap 2, at the exact spot where the cone route would then be entered.
+# [한글] 속도 0을 랩 경계로 쓰면 안 되는 이유. 36런 리플레이 결과,
+#        정지 순간은 4.0초, 재출발 순간은 1.0-1.2초 빠름. 게다가
+#        신호가 녹색이면(run 95) 아예 안 멈추고, 충돌도 정지라
+#        1랩 215-267 m 충돌(125,126,129-132)을 전부 2랩으로 읽음.
 # [한글] 랩 시작점에서 라바콘 입구까지의 거리(m). 1회 측정값이라
 #        거리로 뭔가를 거는 데 쓰기 전에 여러 번 재야 함.
 CONE_ENTRY_M = 197.0              # m into the lap, measured once (run 132)
