@@ -968,3 +968,177 @@ def test_a_stalled_tick_cannot_hand_over_the_whole_angle():
     cap = 4.0 * tuning.TICK_PERIOD * tuning.PASS_RELEASE_RATE / (
         tuning.GAIN_SCALE_MAX * tuning.STEER_KA)
     assert after <= cap + 1e-9, 'a stalled tick handed over {:.3f} rad'.format(after)
+
+
+# --------------------------------------------------------------- lap count
+def _drive(tracker, metres, speed=10.0, band=0, start=400.0):
+    """Feed the tracker `metres` of driving at `speed`, returning the clock."""
+    now = start
+    tracker.update(0.0, 0, now=now)            # first tick only sets the stamp
+    for _ in range(int(metres / (speed * tuning.TICK_PERIOD))):
+        now += tuning.TICK_PERIOD
+        tracker.update(speed, band, now=now)
+    return now
+
+
+def test_the_lap_rolls_on_the_odometer_with_no_checker():
+    """A missed checker must not leave the car on lap 1 for ever."""
+    from hanyang_autonomy.lap import LapTracker
+    t = LapTracker()
+    _drive(t, tuning.LAP_LENGTH + 20.0)
+    assert t.lap == 1, 'a lap can run long; the odometer waits for the band'
+    _drive(t, tuning.LAP_ODO_MAX - tuning.LAP_LENGTH, start=0.0)
+    assert t.lap == 2
+    assert t.source == 'odo'
+
+
+def test_the_checker_rolls_the_lap_and_resets_the_drift():
+    """Seen in the window, the band is the line: snap to it and roll."""
+    from hanyang_autonomy.lap import LapTracker
+    t = LapTracker()
+    now = _drive(t, 330.0)                     # odometer running 40 m slow
+    now = _drive(t, tuning.LAP_BAND_LEAD / 2.0, band=tuning.LAP_BAND_RUN, start=now)
+    assert t.lap == 1, 'the line is still LAP_BAND_LEAD ahead'
+    assert t.distance > 360.0, 'the sighting did not pull the odometer up'
+    _drive(t, tuning.LAP_BAND_LEAD, band=tuning.LAP_BAND_RUN, start=now)
+    assert t.lap == 2
+    assert t.source == 'band'
+    assert t.distance < 10.0, 'lap 2 did not start from the line'
+
+
+def test_a_band_before_the_window_is_not_the_gantry():
+    """56 rows at 180 m in trace129, 45 at 248 m in trace128: both ignored."""
+    from hanyang_autonomy.lap import LapTracker
+    t = LapTracker()
+    _drive(t, 250.0, band=89)                  # the strongest checker ever seen
+    assert t.lap == 1
+    assert t.sightings == 0
+    assert 240.0 < t.distance < 260.0, 'the odometer was snapped by a stray band'
+
+
+def test_a_crossing_is_not_the_gantry_even_inside_the_window():
+    """The widest zebra measures 34 rows; the threshold sits above it."""
+    from hanyang_autonomy.lap import LapTracker
+    t = LapTracker()
+    _drive(t, 340.0, band=34)
+    assert t.sightings == 0
+
+
+def test_the_checker_is_believed_once_though_it_stays_in_frame():
+    """A red at the gantry holds us on the band for seconds; it must not peg."""
+    from hanyang_autonomy.lap import LapTracker
+    t = LapTracker()
+    now = _drive(t, 340.0)
+    for _ in range(200):                       # ten seconds of it in frame
+        now += tuning.TICK_PERIOD
+        t.update(10.0, 89, now=now)
+    assert t.sightings == 1
+    assert t.lap == 2
+
+
+def test_a_stopped_car_does_not_travel():
+    """The light hold and the stop at the line cost the odometer nothing."""
+    from hanyang_autonomy.lap import LapTracker
+    t = LapTracker()
+    now = _drive(t, 100.0)
+    held = t.distance
+    for _ in range(400):                       # twenty seconds at a red
+        now += tuning.TICK_PERIOD
+        t.update(0.0, 0, now=now)
+    assert t.distance == held
+    assert t.lap == 1
+
+
+def test_a_stalled_tick_cannot_hand_over_a_lap():
+    """A frozen node coming back must not jump the odometer by a lap."""
+    from hanyang_autonomy.lap import LapTracker
+    t = LapTracker()
+    t.update(20.0, 0, now=1000.0)
+    before = t.distance
+    t.update(20.0, 0, now=1060.0)              # a minute later
+    assert t.distance - before <= 20.0 * 4.0 * tuning.TICK_PERIOD + 1e-9
+
+
+# -------------------------------------------------------- cone-entry post
+def _striped_post(x=300, top=40, band=18, bands=8, width=4, height=360):
+    """A frame with one red/white striped post standing against the sky."""
+    rgb = np.zeros((height, 640, 3), np.uint8)
+    rgb[:, :] = (120, 160, 210)                  # sky
+    rgb[200:] = (60, 60, 62)                     # road
+    for i in range(bands):
+        y0 = top + i * band
+        colour = (220, 30, 30) if i % 2 == 0 else (245, 245, 245)
+        rgb[y0:y0 + band, x:x + width] = colour
+    return rgb
+
+
+def test_the_striped_post_is_found_and_measured():
+    post = vision.boom_post(_striped_post(x=300, top=40, band=18))
+    assert post.bands >= tuning.BOOM_BANDS
+    assert 299 <= post.x <= 303
+    assert post.width <= tuning.BOOM_MAX_WIDTH
+    assert abs(post.band_px - 18) <= 1
+
+
+def test_the_post_is_found_the_whole_way_in():
+    """8 bands held from the first sighting (6 px) to alongside (29 px)."""
+    for band in (6, 9, 13, 19, 23, 29):
+        post = vision.boom_post(_striped_post(x=280, top=20, band=band))
+        assert post.bands >= tuning.BOOM_BANDS, 'lost the post at {} px'.format(band)
+        assert abs(post.band_px - band) <= 1
+
+
+def test_stripes_with_something_between_them_are_not_a_post():
+    """The cone field is the same two colours; adjacency is what tells them apart."""
+    rgb = _striped_post(x=300, top=40, band=12)
+    for i in range(1, 8):                        # grass between every stripe
+        rgb[40 + i * 12 - 3:40 + i * 12, 300:304] = (70, 140, 60)
+    assert vision.boom_post(rgb).bands < tuning.BOOM_BANDS
+
+
+def test_a_wall_of_stripes_is_not_a_post():
+    """Wider than BOOM_MAX_WIDTH is a building, whatever it is painted."""
+    assert vision.boom_post(_striped_post(x=200, width=60)) == vision.NO_BOOM
+
+
+def test_an_empty_road_sees_no_post():
+    rgb = np.zeros((360, 640, 3), np.uint8)
+    rgb[:200] = (120, 160, 210)
+    rgb[200:] = (60, 60, 62)
+    assert vision.boom_post(rgb) == vision.NO_BOOM
+
+
+def test_too_few_stripes_is_not_a_post():
+    """A cone is orange-white-orange; the threshold is the real stripe count."""
+    assert vision.boom_post(_striped_post(bands=tuning.BOOM_BANDS - 1)) == vision.NO_BOOM
+
+
+def _horizontal_bar(y=170, thickness=16, stripe=45, x0=140, x1=500):
+    """A striped bar lying ACROSS the road: the boom shut, as on lap 1."""
+    rgb = np.zeros((360, 640, 3), np.uint8)
+    rgb[:200] = (120, 160, 210)
+    rgb[200:] = (60, 60, 62)
+    for i, x in enumerate(range(x0, x1, stripe)):
+        rgb[y:y + thickness, x:x + stripe] = (220, 30, 30) if i % 2 == 0 else (245, 245, 245)
+    return rgb
+
+
+def test_a_bar_lying_across_the_road_is_not_a_post():
+    """Horizontal is the gate SHUT. It must never read as the way in."""
+    assert vision.boom_post(_horizontal_bar()) == vision.NO_BOOM
+    # and not when it is close enough to be as thick as a post is wide
+    assert vision.boom_post(_horizontal_bar(y=150, thickness=60, stripe=70,
+                                            x0=60, x1=620)) == vision.NO_BOOM
+
+
+def test_a_slanted_bar_is_not_a_post():
+    """Approached off-centre the shut boom is a diagonal, still not a post."""
+    rgb = np.zeros((360, 640, 3), np.uint8)
+    rgb[:200] = (120, 160, 210)
+    rgb[200:] = (60, 60, 62)
+    for i, x0 in enumerate(range(60, 620, 70)):
+        for k in range(70):
+            x = x0 + k
+            y = 150 + x // 2
+            rgb[y:y + 40, x:x + 1] = (220, 30, 30) if i % 2 == 0 else (245, 245, 245)
+    assert vision.boom_post(rgb) == vision.NO_BOOM

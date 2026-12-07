@@ -20,6 +20,7 @@ pieces run in. The pieces themselves:
   vision.py     camera -> RoadReading, LampReading
   lidar.py      scan -> Obstacles (what blocks us, and which way round)
   control.py    steering law, speed law, stuck recovery
+  lap.py        which lap we are on (counted, not acted on)
   lights.py     start-line wait, roll up to the line, hold for a red
   telemetry.py  1 Hz status line, optional 20 Hz trace
 """
@@ -36,10 +37,12 @@ from orda_interfaces.msg import OrdaDriveCommand
 from .tuning import *
 from .control import (PassLimiter, SteeringController, StuckRecovery, lane_speed,
                       obstacle_speed, pass_angle, watch_speed)
+from .lap import LapTracker
 from .lidar import CLEAR, ObstacleTracker
 from .lights import TrafficLightGate
 from .telemetry import Tracer, status_line
-from .vision import decode_rgb, light_state, painted_band, road_offset
+from .vision import (NO_BOOM, boom_post, decode_rgb, light_state, painted_band,
+                     road_offset)
 
 
 class HanyangAutonomy(Node):
@@ -56,12 +59,14 @@ class HanyangAutonomy(Node):
         self.lights = TrafficLightGate()
         self.stuck = StuckRecovery()
         self.release = PassLimiter()
+        self.laps = LapTracker()
 
         self.obs = CLEAR           # last obstacle answer, for the log
         self.avoid = 0.0           # radians of pass angle, for the trace
         self.yellow_x = float('nan')
         self.target_speed = 0.0
         self.band = 0             # rows of painted band seen this tick
+        self.boom = NO_BOOM        # cone-entrance post, lap 2 only
         self.fail_logged = 0.0
         self.trace = Tracer(TRACE_PATH, self.get_logger())
 
@@ -110,6 +115,15 @@ class HanyangAutonomy(Node):
         # what acting on it cost. The column is here so the next attempt
         # can see where this fires on a real lap before it steers on it.
         self.band = painted_band(rgb)
+        # Lap count. Reads the band and the speed feedback, commands
+        # nothing: the cone section opens on lap 2, but this number has to
+        # be scored against whole runs before anything is routed on it.
+        self.laps.update(self.speed_mps, self.band)
+        # The cone entrance, and only once its boom is up. Looking for it
+        # on lap 1 would cost the tick for a post we may not pass through,
+        # and the whole point of the lap count is that this question is
+        # only asked when the answer can matter. Measured, not acted on.
+        self.boom = (boom_post(rgb) if self.laps.lap >= CONE_LAP else NO_BOOM)
         self.steer.observe(road)
 
         # What is in the way, and which side we would go round it.
@@ -139,7 +153,8 @@ class HanyangAutonomy(Node):
             self.get_logger().info(status_line(
                 self.steer.rows_seen, self.steer.lane_error, self.steer.curvature,
                 self.steering, self.target_speed, self.speed_mps, self.obs.distance,
-                self.avoid, self.lights.light, self.lights.hold, self.lights.launched))
+                self.avoid, self.lights.light, self.lights.hold, self.lights.launched,
+                self.laps.lap, self.laps.distance, self.boom.bands, self.boom.band_px))
         except Exception as exc:
             self.get_logger().warn('report() failed: {!r}'.format(exc))
 
@@ -170,7 +185,8 @@ class HanyangAutonomy(Node):
             self.steer.rows_seen, self.steer.raw_error, self.steer.lane_error,
             self.steer.curvature, self.steering, self.target_speed, self.speed_mps,
             self.obs.distance, self.lights.light, self.yellow_x, self.avoid,
-            self.obs.held, self.band)
+            self.obs.held, self.band, self.laps.lap, self.laps.distance,
+            self.boom.bands, self.boom.x, self.boom.band_px)
 
         msg = OrdaDriveCommand()
         msg.header.stamp = self.sensor_stamp

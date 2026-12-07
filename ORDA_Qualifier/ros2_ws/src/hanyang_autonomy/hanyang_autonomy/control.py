@@ -247,7 +247,7 @@ def obstacle_speed(speed, lane, obstacles):
             # Squaring the shortfall keeps the late braking - about 12
             # m/s at 15 m, 6.6 at 10, AVOID_SPEED at 8 - and hands the
             # long approach back: 59 -> 67 km/h on those far ticks.
-            ease = 1.0 - (1.0 - ease) ** 2
+            ease = 1.0 - (1.0 - ease) 
             speed = min(speed, AVOID_SPEED + ease * (speed - AVOID_SPEED))
         if clearance <= BLOCKED_STOP:
             # A side to pass on is known, so creep and steer rather

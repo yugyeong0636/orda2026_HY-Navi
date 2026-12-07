@@ -232,3 +232,25 @@ def test_commands_match_the_recorded_run(driven):
                          .format(tick, phase, g_speed, speed, g_wheel, wheel))
     assert not drift, 'commands changed on {} of {} ticks:\n{}'.format(
         len(drift), len(rows), '\n'.join(drift[:20]))
+
+
+# ------------------------------------------------------------- cone entry
+def test_the_cone_post_is_only_looked_for_on_lap_2(node, clock):
+    """Lap 1 drives past a closed boom; asking there is work for nothing."""
+    import numpy as np
+    from hanyang_autonomy import tuning
+    from hanyang_autonomy.vision import NO_BOOM
+    from test_units import _striped_post
+
+    rgb = _striped_post(x=300, top=40, band=18)
+    node.image = harness.ImageMsg(rgb, harness.Stamp(1, 0))
+    node.sensor_stamp = node.image.header.stamp
+
+    node.laps.lap = 1
+    node.control()
+    assert node.boom == NO_BOOM, 'the post was read on lap 1'
+
+    node.laps.lap = tuning.CONE_LAP
+    node.control()
+    assert node.boom.bands >= tuning.BOOM_BANDS, 'the post was missed on lap 2'
+    assert 299 <= node.boom.x <= 303

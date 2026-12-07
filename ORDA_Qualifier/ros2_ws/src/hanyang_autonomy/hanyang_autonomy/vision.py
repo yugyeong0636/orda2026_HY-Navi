@@ -16,6 +16,12 @@ from .tuning import *
 # rows: how many of SCAN_ROWS produced an aim point, i.e. how much to trust it.
 # yellow_x: centre-line pixel at YELLOW_REPORT_ROW, for the trace only.
 RoadReading = collections.namedtuple('RoadReading', 'error curvature rows yellow_x')
+# bands: alternating red/white stripes counted up the post, 0 for no post.
+# x: the post's centre column; width: how many columns carry the stripes.
+# top: the topmost row of the stripes; band_px: the median stripe height,
+# which grows as the post is approached and is the only range gauge the
+# camera has for it.
+BoomReading = collections.namedtuple('BoomReading', 'bands x width top band_px')
 # state: 'red' / 'yellow' / 'green' / None. row and area are set whenever a
 # lamp-shaped blob was found, even when its hue could not be classified, so
 # the approach to the line still has a distance gauge on an unreadable lamp.
@@ -23,6 +29,7 @@ LampReading = collections.namedtuple('LampReading', 'state row area')
 
 NO_ROAD = RoadReading(0.0, 0.0, 0, float('nan'))
 NO_LAMP = LampReading(None, None, 0)
+NO_BOOM = BoomReading(0, float('nan'), 0, 0, 0)
 
 
 def decode_rgb(msg):
@@ -275,3 +282,92 @@ def light_state(rgb):
     else:
         state = 'yellow' if top_count == yellow else 'green'
     return LampReading(state, row, area)
+
+
+def _stripe_chain(column):
+    """Longest run of ADJACENT alternating red/white bands in one column.
+
+    Returns (bands, heights, top). Adjacency is the whole trick: the post
+    is red|white|red|white with nothing in between, while a barricade seen
+    end-on or a brick wall with white window bands gives the same colours
+    with gaps of something else between them. Allowing those gaps found
+    7-band "posts" in the cone field; requiring adjacency does not.
+    """
+    edges = np.flatnonzero(np.diff(column)) + 1
+    bounds = np.concatenate(([0], edges, [column.size]))
+    kinds = column[bounds[:-1]]
+    lengths = np.diff(bounds)
+    best_n, best = 0, []
+    run = []
+    for kind, start, length in zip(kinds, bounds[:-1], lengths):
+        if kind and BOOM_BAND_PX[0] <= length <= BOOM_BAND_PX[1]:
+            if run and run[-1][0] != kind:
+                run.append((kind, start, length))
+            else:
+                run = [(kind, start, length)]
+        else:
+            run = []
+        if len(run) > best_n:
+            best_n, best = len(run), list(run)
+    if not best:
+        return 0, [], 0
+    return best_n, [int(r[2]) for r in best], int(best[0][1])
+
+
+def boom_post(rgb):
+    """The red-and-white striped post at the cone entrance, or NO_BOOM.
+
+    VERTICAL ONLY, and that is the point. The boom lies across the
+    entrance on lap 1 and stands up on lap 2, so a striped bar lying
+    horizontally is the way in being shut. The stripes are counted DOWN A
+    SINGLE COLUMN, and a horizontal bar puts one colour in each column -
+    it cannot reach BOOM_BANDS however close or thick it is.
+
+    The post is otherwise the one thing at that junction that cannot be
+    confused with the course: a narrow column of evenly spaced red and
+    white bands standing well above the horizon. The cones beside it are
+    the same two colours and the barricade across the entrance is the
+    same two colours, which is why the test is the pattern and not the
+    colour - see the BOOM_* notes in tuning.py for what each number was
+    measured against.
+    """
+    band = rgb[:BOOM_ROW_MAX]
+    hsv = cv2.cvtColor(band, cv2.COLOR_RGB2HSV)
+    hue, sat, value = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    red = (((hue <= BOOM_RED_HUE) | (hue >= 180 - BOOM_RED_HUE))
+           & (sat > BOOM_RED_MIN_S) & (value > BOOM_RED_MIN_V))
+    white = (sat < BOOM_WHITE_MAX_S) & (value > BOOM_WHITE_MIN_V)
+
+    # Only columns holding enough of BOTH colours can carry the stripes,
+    # and on the recorded frames that is 8 columns of 640 on average. The
+    # chain below is a Python loop, so it only ever sees those.
+    candidates = np.flatnonzero((red.sum(axis=0) >= BOOM_MIN_PIXELS)
+                                & (white.sum(axis=0) >= BOOM_MIN_PIXELS))
+    if candidates.size == 0:
+        return NO_BOOM
+
+    labels = np.where(red, 2, np.where(white, 1, 0)).astype(np.int8)
+    found = {}
+    for x in candidates:
+        bands, heights, top = _stripe_chain(labels[:, x])
+        if bands >= BOOM_BANDS:
+            found[int(x)] = (bands, heights, top)
+    if not found:
+        return NO_BOOM
+
+    # Adjacent qualifying columns are one post. The widest group is not
+    # wanted here, the strongest is: take the column with the most bands
+    # and measure the post around it.
+    best_x = max(found, key=lambda x: (found[x][0], -abs(x - IMAGE_CENTRE)))
+    lo = hi = best_x
+    while lo - 1 in found:
+        lo -= 1
+    while hi + 1 in found:
+        hi += 1
+    width = hi - lo + 1
+    if width > BOOM_MAX_WIDTH:          # a wall, not a post
+        return NO_BOOM
+    bands, heights, top = found[best_x]
+    inner = heights[1:-1] if len(heights) > 2 else heights
+    return BoomReading(bands, 0.5 * (lo + hi), width, top,
+                       float(np.median(inner)))
