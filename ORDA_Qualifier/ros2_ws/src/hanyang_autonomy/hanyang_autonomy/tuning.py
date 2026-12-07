@@ -12,6 +12,31 @@ in control.py, which is where all the speed limits are combined.
 """
 import os as _os
 
+# ============================================================ where it stands
+# 49 s for the two laps, 2026-12-07, WITHOUT the cone route: the car takes
+# the ordinary turning section both laps, exactly as this file drives it.
+# Against 75.0 s at run 88 and 65.1 s at run 113, that is the fastest the
+# course has been driven here.
+#
+# Two things to keep honest about it. The number is a HUD reading from a
+# run launched without --evaluation, so there is no race-run JSON behind
+# it and nothing replayable - every other figure in this file can be
+# traced to a run on disk, and this one cannot. And it is one run: the
+# pedestrian alone is worth 15 s and is stochastic, which is why the note
+# in running-the-simulator says one run cannot judge a change.
+#
+# What is NOT in it: the cone section. boom_post() sees the gate open on
+# lap 2 and the lap counter knows which lap it is, but nothing routes on
+# either - see the cone entry section at the foot of this file. So 49 s is
+# the baseline the cone shortcut has to beat, not a time that includes it.
+#
+# Still open at this time: the stopped vehicle at 215-267 m, which ends a
+# run outright often enough that most traces here are DNFs.
+# [한글] 라바콘 구간 통과 없이 2랩 49초(2026-12-07). 단 HUD로 본
+#        값이라 결과 JSON이 없고, 1회 주행이라 평균이 아님.
+#        라바콘 진입은 아직 주행에 연결되지 않았음 = 49초는
+#        라바콘 지름길이 이겨야 할 기준선.
+
 # ---------------------------------------------------------------- geometry
 # [한글] 화면 가로 중심(px). 조준점이 여기서 얼마나 벗어났는지가 오차의 원점.
 #        640px 프레임의 절반이라 카메라가 바뀌지 않는 한 건드릴 값이 아님.
@@ -833,7 +858,7 @@ PASS_DROP = 0.4                   # s of "no way round" before the side is dropp
 # [한글] 제동 전용 밴드의 반폭(m). 주행 코리도보다 넓게 잡는 별도 밴드.
 WATCH_HALF = 2.0                  # m either side of our line
 # [한글] 그 밴드의 거리(m). 코리도 밖이어도 여기 들어오면 감속.
-WATCH_RANGE = 10.0                # m: only what is close enough to matter
+WATCH_RANGE = 7.0                # m: only what is close enough to matter
 # [한글] 그 밴드에 뭐라도 있으면 적용되는 평평한 속도 캡(램프 아님).
 #        보행자에 대한 답은 언제나 제동이라는 설계 - 피한 자리로 걸어오기 때문.
 WATCH_SPEED = 22.0                 # m/s cap while anything is in the band
