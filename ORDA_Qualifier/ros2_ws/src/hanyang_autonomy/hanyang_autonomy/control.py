@@ -283,6 +283,32 @@ def watch_speed(speed, watch):
     return min(speed, WATCH_SPEED) if math.isfinite(watch) else speed
 
 
+def smooth_speed(held, wanted):
+    """The speed target the car is actually given, from the one asked for.
+
+    The wheel has had a filter and a rate limit on its target since the
+    weave of 2026-11-29; the speed target had neither, and in a corner it
+    moved 0.52-0.78 m/s EVERY TICK while the car ran 2.4-4.9 m/s below it
+    (traces 121, 124, 127, 128, 133). That is the corridor sweeping the
+    outside of the bend, not traffic, and obstacle_speed() turned every
+    range jump straight into a new target. This gives the speed the same
+    treatment: an EMA, then a cap on the change per tick.
+
+    `held` is last tick's given target, `wanted` what the caps ask for now.
+
+    A BRAKE IS NOT JITTER. A drop of SPEED_DROP_NOW or more - a pedestrian,
+    a red light, a stopped car - is applied whole, this tick, with neither
+    the filter nor the limit in the way. Smoothing may cost a little
+    acceleration; it must never cost a stop.
+    """
+    if not math.isfinite(wanted):
+        return held
+    if wanted <= held - SPEED_DROP_NOW:
+        return wanted
+    target = held + SPEED_TARGET_SMOOTH * (wanted - held)
+    return held + max(-SPEED_SLEW, min(SPEED_SLEW, target - held))
+
+
 class StuckRecovery:
     """Breaks the one remaining full stop out of itself.
 

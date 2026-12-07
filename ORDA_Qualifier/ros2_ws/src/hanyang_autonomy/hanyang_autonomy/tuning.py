@@ -281,6 +281,67 @@ CURVE_TRUST_MIN = 0.15            # what is left of STEER_KC at that point
 TICK_PERIOD = 0.05                # s: the command rate the rules recommend
 # [한글] 틱당 핸들 변화 상한 = 200 units/s. 룰북이 정한 한계라 올리면 규칙 위반.
 STEER_SLEW = 10.0                 # 200 units/s limit at 20 Hz -> 10 per tick
+# The steering target is smoothed and rate-limited above; the SPEED target
+# was not, and measuring the corners showed what that costs. Over traces
+# 121, 124, 127, 128 and 133, on ticks with the wheel past 25 units:
+#
+#   the speed target moves      0.52-0.78 m/s EVERY TICK, which is 10-16
+#                               m/s a second of target movement
+#   the car runs                2.4-4.9 m/s BELOW the target it was given
+#
+# The target is not tracking anything the car can follow. The source is
+# the corridor: as the wheel turns, the share of ticks with something in
+# it goes 40% -> 97% while the median range stays about 20 m, so it is
+# the outside of the bend being swept, not traffic. The range then jumps
+# more than 5 m on 4% of corner ticks, and obstacle_speed() turns each
+# jump straight into a new target.
+#
+# So the same treatment the wheel gets: a first-order filter, then a cap
+# on the change per tick. The filter is slower than the wheel's 0.6
+# because a speed target is not a direction - lag here costs a little
+# acceleration, where lag in the wheel costs the line.
+# [한글] 속도 목표값 평활 계수. 지연 = (1-a)/a * 0.05 = 0.093초.
+#        올리면 반응은 빨라지지만 코너에서 다시 덜땀따땀해짐.
+SPEED_TARGET_SMOOTH = 0.35        # EMA on the speed target; lag about 0.09 s
+# 0.6 m/s a tick is 12 m/s^2, above anything the car does on its own, so
+# this clips the spikes and leaves ordinary acceleration untouched.
+# [한글] 틱당 속도 목표 변화 상한(m/s). 12 m/s^2라 정상 가속은 건드리지
+#        않고 튀는 값만 깎임.
+SPEED_SLEW = 0.6                  # m/s per tick: 12 m/s^2, only clips spikes
+# THE ESCAPE HATCH, and the reason this is safe. A brake demand is not
+# jitter: a pedestrian, a red light or a stopped car drops the target by
+# far more than the corridor's chatter ever does. Anything asking for a
+# drop this big is applied WHOLE, on the tick it arrives, with no filter
+# and no rate limit - the smoothing may cost a little speed, it must
+# never cost a stop. The corner chatter measured above is 0.52-0.78 m/s
+# a tick, so 3.0 is four times the noise and well under a real brake.
+# [한글] 이만큼 큰 감속 요구는 평활 없이 그 틱에 그대로 적용.
+#        보행자·적신호·정지차량 브레이크가 늦어지면 안 되므로 필수.
+SPEED_DROP_NOW = 3.0              # m/s: a drop at least this big bypasses both
+# DRIVEN, run 134, 2026-12-07. First run with the filter in:
+#
+#                          run 133 (no filter)   run 134 (filter)
+#   speed target moves        0.78 m/s a tick      0.47
+#   car below its target      3.63 m/s             0.90
+#   corner mean speed        15.30 m/s            15.84
+#   overall mean speed       16.45 m/s            16.47
+#   result                   DNF at 258 m         FINISHED 49.58 s, 0 pen
+#
+# Read it the right way round. The car did not get faster to catch the
+# target; the target came down to what the car could already do. Overall
+# mean speed is unchanged to two decimals and the top speed is the same
+# 22.22 m/s cap, so nothing was given away - the corner is 0.5 m/s better
+# and the command is finally something the vehicle can follow.
+#
+# ONE RUN, and the finish is the part to trust least: runs 125, 126, 129,
+# 130, 131, 132 and 133 all ended early on the stopped vehicle and this
+# one did not, which is as likely to be the draw as the filter. The
+# jitter and tracking numbers are the ones worth anything here, and even
+# those are a single trace against a single trace.
+# [한글] run 134 결과. 목표값 떨림 0.78 -> 0.47 m/s/틱, 목표 대비
+#        미달 폭 3.63 -> 0.90 m/s. 차가 빨라진 게 아니라 목표가
+#        따라갈 수 있는 값으로 내려왔음(전체 평균 속도는 동일).
+#        단 1회 주행이고, 완주 여부는 운일 가능성이 큼.
 # One frame that disagrees with the last one is not news, it is the run
 # selection flipping. Measured over three clean runs, the frame-to-frame
 # change in the RAW measurement is 2 px at the median, 12 at p90, 33 at p99

@@ -36,7 +36,7 @@ from orda_interfaces.msg import OrdaDriveCommand
 
 from .tuning import *
 from .control import (PassLimiter, SteeringController, StuckRecovery, lane_speed,
-                      obstacle_speed, pass_angle, watch_speed)
+                      obstacle_speed, pass_angle, smooth_speed, watch_speed)
 from .lap import LapTracker
 from .lidar import CLEAR, ObstacleTracker
 from .lights import TrafficLightGate
@@ -180,7 +180,7 @@ class HanyangAutonomy(Node):
         self.steer_target += STEER_TARGET_SMOOTH * (steering - self.steer_target)
         delta = max(-STEER_SLEW, min(STEER_SLEW, self.steer_target - self.steering))
         self.steering += delta
-        self.target_speed = speed
+        self.target_speed = smooth_speed(self.target_speed, speed)
         self.trace.write(
             self.steer.rows_seen, self.steer.raw_error, self.steer.lane_error,
             self.steer.curvature, self.steering, self.target_speed, self.speed_mps,
@@ -193,7 +193,7 @@ class HanyangAutonomy(Node):
         msg.header.frame_id = 'base_link'
         self.sequence += 1
         msg.sequence = self.sequence
-        msg.target_speed_mps = float(speed)
+        msg.target_speed_mps = float(self.target_speed)
         msg.steering_command = float(self.steering)
         self.publisher.publish(msg)
 

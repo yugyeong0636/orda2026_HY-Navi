@@ -1142,3 +1142,62 @@ def test_a_slanted_bar_is_not_a_post():
             y = 150 + x // 2
             rgb[y:y + 40, x:x + 1] = (220, 30, 30) if i % 2 == 0 else (245, 245, 245)
     assert vision.boom_post(rgb) == vision.NO_BOOM
+
+
+# ------------------------------------------------- the speed target filter
+def _settle(start, wanted, ticks):
+    """Run smooth_speed for `ticks` and return every target it gave."""
+    held, out = start, []
+    for _ in range(ticks):
+        held = control.smooth_speed(held, wanted)
+        out.append(held)
+    return out
+
+
+def test_a_brake_demand_is_never_delayed():
+    """The whole safety case: a big drop lands on the tick it arrives."""
+    wanted = 20.0 - tuning.SPEED_DROP_NOW
+    assert control.smooth_speed(20.0, wanted) == wanted
+    assert control.smooth_speed(20.0, 0.0) == 0.0      # a red, a pedestrian
+    assert control.smooth_speed(8.0, 0.0) == 0.0
+
+
+def test_a_drop_smaller_than_the_hatch_is_smoothed():
+    """Corner chatter measured 0.52-0.78 m/s a tick; it must not pass whole."""
+    got = control.smooth_speed(20.0, 19.0)
+    assert 19.0 < got < 20.0
+    assert got == pytest.approx(20.0 + tuning.SPEED_TARGET_SMOOTH * -1.0)
+
+
+def test_the_filter_damps_an_alternating_target():
+    """A target flipping either side of 18 must not drag the car with it."""
+    held, seen = 18.0, []
+    for i in range(40):
+        held = control.smooth_speed(held, 18.0 + (1.0 if i % 2 else -1.0))
+        seen.append(held)
+    swing = max(seen[10:]) - min(seen[10:])
+    assert swing < 2.0 * 0.5          # the raw target swings 2.0 m/s
+    assert all(17.0 < v < 19.0 for v in seen)
+
+
+def test_the_rise_is_capped_per_tick():
+    """0.6 m/s a tick is 12 m/s^2 - above anything the car does by itself."""
+    steps = _settle(0.0, 25.0, 3)
+    assert steps[0] == pytest.approx(tuning.SPEED_SLEW)
+    for a, b in zip([0.0] + steps, steps):
+        assert b - a <= tuning.SPEED_SLEW + 1e-9
+
+
+def test_it_converges_on_a_steady_target():
+    """Lag is the price; never reaching the target would not be."""
+    steps = _settle(5.0, 20.0, 200)
+    assert steps[-1] == pytest.approx(20.0, abs=1e-6)
+
+
+def test_a_standstill_stays_a_standstill():
+    assert control.smooth_speed(0.0, 0.0) == 0.0
+
+
+def test_a_broken_reading_leaves_the_target_alone():
+    assert control.smooth_speed(12.0, float('nan')) == 12.0
+    assert control.smooth_speed(12.0, math.inf) == 12.0

@@ -159,8 +159,23 @@ def test_a_wall_is_braked_for_and_then_escaped(driven):
     # for up to TRACK_HOLD. That the wall itself offers none is checked on
     # path_obstacle directly, in test_path_obstacle_brakes_when_neither_side_fits.
     assert min(wall['speeds']) == 0.0, 'it must brake to a stop'
-    assert any(speed == pytest.approx(tuning.CRAWL_SPEED) for speed in wall['speeds']), \
-        'and then creep out of it'
+    # The creep used to appear whole on the tick it was asked for, so this
+    # read `any(speed == CRAWL_SPEED)`. smooth_speed() filters the target
+    # now, and the escape is a ramp towards CRAWL_SPEED instead of a step
+    # onto it - which is also why the brake above still lands on one tick:
+    # a drop that big goes through SPEED_DROP_NOW's hatch untouched. What
+    # the test is for is unchanged: the stop has to break itself.
+    speeds = wall['speeds']
+    last_stop = max(i for i, v in enumerate(speeds) if v == 0.0)
+    escape = speeds[last_stop + 1:]
+    assert len(escape) >= 10, 'the stop should break before the phase ends'
+    assert escape[0] == pytest.approx(tuning.SPEED_SLEW), \
+        'and pull away at the rate limit, not at a step'
+    assert max(escape) > 2 * tuning.MIN_SPEED, 'and reach a speed that is moving'
+    # Deliberately not "it climbs every tick": how far it gets before the
+    # corridor trims it again depends on BASE_SPEED and the brake ramp,
+    # which are tuned between runs. Getting away from the stop is the
+    # invariant; the shape of the pull-away is not.
 
 
 @pytest.mark.xfail(strict=True, reason=(
